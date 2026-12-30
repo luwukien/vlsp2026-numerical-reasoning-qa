@@ -39,7 +39,30 @@ def split_top_level(text):
     - Mỗi phần được strip khoảng trắng, phần rỗng thì bỏ.
     - Ngoặc không cân bằng (thừa '(' hoặc thừa ')') -> raise ValueError.
     """
-    raise NotImplementedError
+    depth = 0
+    parts = []
+    current = []
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise ValueError(f"Unbalanced closing parenthesis in {text}")
+        if depth == 0 and ch == ";":
+            part = "".join(current).strip()
+            if part:
+                parts.append(part)
+            current = []
+        else:
+            current.append(ch)
+    if depth != 0:
+        raise ValueError(f"Unbalanced closing parenthesis in {text}")
+    if depth == 0:
+        part = "".join(current).strip()
+        if part:
+            parts.append(part)
+    return parts
 
 
 def parse_program(program):
@@ -52,7 +75,14 @@ def parse_program(program):
       phép tính có tồn tại hay không.
     - Bước không có dạng ten(...) -> raise ValueError.
     """
-    raise NotImplementedError
+    steps = []
+    for step in split_top_level(program.replace("\n", ";")):
+        match = re.fullmatch(r"([a-z_]+)\((.*)\)", step, re.DOTALL)
+        if match is None:
+            raise ValueError(f"Bước không đúng dạng ten(...): {step!r}")
+        op, inside = match.groups()
+        steps.append((op, split_top_level(inside)))
+    return steps
 
 
 # ---------- 2. Skeleton và modality ----------
@@ -68,7 +98,21 @@ def program_skeleton(program):
       none (không phân biệt hoa thường), ngược lại -> 'L'.
     - Tham số nối bằng ';' (không có dấu cách), các bước nối bằng '; '.
     """
-    raise NotImplementedError
+    steps = []
+    for op, args in parse_program(program):
+        new_args = []
+        if op in ARITHMETIC_OPERATIONS:
+            for a in args:
+                if re.fullmatch(r"#\d+", a) or a in {"1", "100", "1000"}:
+                    new_args.append(a)
+                else:
+                    new_args.append("N")
+        else:
+            new_args.append("S")
+            for a in args[1:]:
+                new_args.append("none" if a.lower() == "none" else "L")
+        steps.append(f"{op}({';'.join(new_args)})")
+    return "; ".join(steps)
 
 
 def modality(record):
@@ -81,7 +125,17 @@ def modality(record):
                   '-3.5', '16%' (tính cả hằng như 100; '#0' thì không tính)
     Không có phần nào -> 'literal-only'.
     """
-    raise NotImplementedError
+    has_chart = has_table = has_literal = False
+    for op, args in parse_program(record["qa"]["program"]):
+        if op in CHART_OPERATIONS:
+            has_chart = True
+        elif op in TABLE_OPERATIONS:
+            has_table = True
+        elif any(re.fullmatch(r"-?\d+(\.\d+)?%?", a) for a in args):
+            has_literal = True
+    parts = [name for name, present in
+             [("chart", has_chart), ("table", has_table), ("literal", has_literal)] if present]
+    return "+".join(parts) or "literal-only"
 
 
 # ---------- 3. Chia fold ----------
@@ -96,7 +150,14 @@ def document_key(record):
     4. sha256 hexdigest (utf-8) của chuỗi đó, lấy 16 ký tự đầu.
     Record có thể thiếu 'images' hoặc 'tables': coi như rỗng.
     """
-    raise NotImplementedError
+    def sha256(text):
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    content = {
+        "images": sorted(record.get("images", {}).values()),
+        "tables": sorted(sha256(table) for table in record.get("tables", {}).values()),
+    }
+    return sha256(json.dumps(content, ensure_ascii=False, sort_keys=True))[:16]
 
 
 def make_folds(records):
@@ -120,4 +181,54 @@ def make_folds(records):
        Hòa thì chọn fold đang ít câu hơn, vẫn hòa thì số fold nhỏ hơn.
        Cộng hiệu của từng t ngay trong một vòng lặp, để sai số làm tròn giống bản gốc.
     """
-    raise NotImplementedError
+    n_folds = 5
+
+    # 1. gom câu hỏi theo tài liệu
+    docs = defaultdict(list)
+    for r in records:
+        docs[document_key(r)].append(r)
+
+    # 2. đặc trưng của mỗi tài liệu
+    skeletons = Counter(program_skeleton(r["qa"]["program"]) for r in records)
+    common = {s for s, _ in skeletons.most_common(20)}
+    features = {}
+    for key, rows in docs.items():
+        f = Counter()
+        for r in rows:
+            s = program_skeleton(r["qa"]["program"])
+            f["modality:" + modality(r)] += 1
+            f["skeleton:" + (s if s in common else "<other>")] += 1
+        f["questions"] = len(rows)
+        f["documents"] = 1
+        features[key] = f
+
+    # 3. mỗi fold nên có 1/5 tổng của từng đặc trưng
+    total = Counter()
+    for f in features.values():
+        total.update(f)
+    target = {t: n / n_folds for t, n in total.items()}
+
+    # 4. tài liệu hiếm xếp trước, khi các fold còn nhiều chỗ để chọn
+    def rarity(key):
+        return sum(n / total[t] for t, n in features[key].items() if t != "questions")
+
+    order = sorted(docs, key=lambda key: (-rarity(key), -len(docs[key]), key))
+
+    # 5. đặt từng tài liệu vào fold đang cần nó nhất
+    fold_totals = [Counter() for _ in range(n_folds)]
+
+    def cost(i, f):
+        now = fold_totals[i]
+        change = 0
+        for t, goal in target.items():
+            scale = max(goal, 1.0)
+            change += ((now[t] + f[t] - goal) / scale) ** 2 - ((now[t] - goal) / scale) ** 2
+        return change, now["questions"], i
+
+    folds = {}
+    for key in order:
+        best = min(range(n_folds), key=lambda i: cost(i, features[key]))
+        fold_totals[best].update(features[key])
+        for r in docs[key]:
+            folds[r["qid"]] = best
+    return folds
